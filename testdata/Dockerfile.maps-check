@@ -1,0 +1,31 @@
+# e2e check for the stage0 changes (blob wipe + file-backed ld-linux).
+# Verifies on linux/amd64 via /proc/<pid>/maps and /proc/<pid>/mem.
+ARG GO_VERSION=1.25
+FROM golang:${GO_VERSION}-bookworm AS test
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    gcc \
+    libc6-dev \
+  && rm -rf /var/lib/apt/lists/*
+
+ENV CGO_ENABLED=1
+
+WORKDIR /src
+COPY . .
+
+RUN go test ./...
+
+RUN go build -o /usr/local/bin/malasada ./cli
+
+# SUBSTANTIAL_INDUSTRY is linux/amd64-only.
+RUN [ "$(dpkg --print-architecture)" = "amd64" ] || (echo "maps-check requires linux/amd64" && exit 1)
+
+RUN /usr/local/bin/malasada -o /tmp/substantial.bin ./testdata/SUBSTANTIAL_INDUSTRY.so
+
+RUN gcc -O2 -o /tmp/runner ./testdata/runner/runner.c
+RUN gcc -O2 -o /tmp/checker ./testdata/mapscheck/checker.c
+
+# The checker runs the runner in the background, inspects /proc/<pid>/maps and
+# /proc/<pid>/mem, and exits nonzero if any assertion fails.
+RUN /tmp/checker /tmp/runner /tmp/substantial.bin

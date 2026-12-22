@@ -50,6 +50,8 @@
 #define AT_PAGESZ 6
 #define AT_BASE 7
 #define AT_ENTRY 9
+#define AT_SECURE 23
+#define AT_SYSINFO_EHDR 33
 
 // openat(2)
 #define AT_FDCWD -100
@@ -58,8 +60,10 @@
 #define PROT_READ  0x1
 #define PROT_WRITE 0x2
 #define PROT_EXEC  0x4
+#define PROT_NONE  0x0
 
 #define MAP_PRIVATE   0x02
+#define MAP_FIXED     0x10
 #define MAP_ANONYMOUS 0x20
 #define MAP_GROWSDOWN 0x0100
 
@@ -190,6 +194,7 @@ static inline long sys_call1(long n, long a1) { return sys_call6(n, a1, 0, 0, 0,
 #define __NR_mmap       9
 #define __NR_mprotect   10
 #define __NR_munmap     11
+#define __NR_mincore    27
 #define __NR_openat     257
 #define __NR_exit_group 231
 
@@ -202,6 +207,10 @@ static inline long sys_mprotect(void *addr, size_t len, int prot) {
 }
 
 static inline long sys_munmap(void *addr, size_t len) { return sys_call2(__NR_munmap, (long)addr, (long)len); }
+
+static inline long sys_mincore(void *addr, size_t len, unsigned char *vec) {
+  return sys_call3(__NR_mincore, (long)addr, (long)len, (long)vec);
+}
 
 static inline long sys_openat(int dirfd, const char *path, int flags, int mode) {
   return sys_call4(__NR_openat, (long)dirfd, (long)path, flags, mode);
@@ -264,6 +273,7 @@ static inline long sys_call4(long n, long a1, long a2, long a3, long a4) {
 #define __NR_mmap       90
 #define __NR_mprotect   125
 #define __NR_munmap     91
+#define __NR_mincore    218
 #define __NR_openat     295
 #define __NR_exit_group 252
 
@@ -294,6 +304,10 @@ static inline void *sys_mmap(void *addr, size_t len, int prot, int flags, int fd
 
 static inline long sys_mprotect(void *addr, size_t len, int prot) { return sys_call3(__NR_mprotect, (long)addr, (long)len, prot); }
 static inline long sys_munmap(void *addr, size_t len) { return sys_call2(__NR_munmap, (long)addr, (long)len); }
+static inline long sys_mincore(void *addr, size_t len, unsigned char *vec) {
+  return sys_call3(__NR_mincore, (long)addr, (long)len, (long)vec);
+}
+
 static inline long sys_openat(int dirfd, const char *path, int flags, int mode) {
   return sys_call4(__NR_openat, (long)dirfd, (long)path, flags, mode);
 }
@@ -349,6 +363,7 @@ static inline long sys_call1(long n, long a1) { return sys_call6(n, a1, 0, 0, 0,
 #define __NR_mmap       222
 #define __NR_mprotect   226
 #define __NR_munmap     215
+#define __NR_mincore    232
 #define __NR_openat     56
 #define __NR_exit_group 94
 
@@ -357,6 +372,10 @@ static inline void *sys_mmap(void *addr, size_t len, int prot, int flags, int fd
 }
 static inline long sys_mprotect(void *addr, size_t len, int prot) { return sys_call3(__NR_mprotect, (long)addr, (long)len, prot); }
 static inline long sys_munmap(void *addr, size_t len) { return sys_call2(__NR_munmap, (long)addr, (long)len); }
+static inline long sys_mincore(void *addr, size_t len, unsigned char *vec) {
+  return sys_call3(__NR_mincore, (long)addr, (long)len, (long)vec);
+}
+
 static inline long sys_openat(int dirfd, const char *path, int flags, int mode) {
   return sys_call4(__NR_openat, (long)dirfd, (long)path, flags, mode);
 }
@@ -382,7 +401,19 @@ static inline void jump_with_stack(uintptr_t dest, uintptr_t *new_stack) {
 }
 
 static inline void clear_cache(void *start, void *end) {
-  __builtin___clear_cache((char *)start, (char *)end);
+  // Flush both I-cache and D-cache for the range, like compiler-rt's
+  // __clear_cache, but without pulling in compiler-rt (nostdlib build).
+  uintptr_t lo = (uintptr_t)start & ~7ull;
+  uintptr_t hi = (uintptr_t)end;
+  for (uintptr_t p = lo; p < hi; p += 64) {
+    __asm__ volatile("dc cvau, %0" ::"r"(p) : "memory");
+  }
+  __asm__ volatile("dsb ish" ::: "memory");
+  for (uintptr_t p = lo; p < hi; p += 64) {
+    __asm__ volatile("ic ivau, %0" ::"r"(p) : "memory");
+  }
+  __asm__ volatile("dsb ish\n"
+                   "isb\n" ::: "memory");
 }
 
 #else
@@ -414,8 +445,6 @@ static inline void dbg(const char *s) {
 // -----------------------------
 
 static inline void keep_ptr(const volatile void *p) { __asm__ volatile("" ::"r"(p)); }
-
-__attribute__((section(".text"), aligned(1))) static const char path_auxv[] = "/proc/self/auxv";
 
 #if defined(__x86_64__)
 __attribute__((section(".text"), aligned(1))) static const char path_ld_linux[] = "/lib64/ld-linux-x86-64.so.2";
@@ -774,6 +803,29 @@ static inline uint64_t page_floor(uint64_t x) { return x & ~(uint64_t)(PAGE_SIZE
 static inline uint64_t page_ceil(uint64_t x) { return (x + (PAGE_SIZE - 1)) & ~(uint64_t)(PAGE_SIZE - 1); }
 static inline int is_syscall_err_ptr(const void *p) { return (uintptr_t)p >= (uintptr_t)-4095; }
 
+// Exit with a single code on any loader failure. 127 is what a shell
+// reports for "command not found", and one code keeps error handling simple.
+#define MSDA_EXIT 127
+
+// Bounds for the stack scan in read_auxv_from_stack.
+#define STACK_SCAN_PAGES 1
+#define STACK_SCAN_LIMIT (64ull * 1024ull * 1024ull)
+
+// Wipe the resident blob (MSDA header + embedded payload, compressed or
+// not) once the payload ELF has been mapped elsewhere, so the loader's
+// copy is not needed. The blob is mapped R+X by the runner, so make the
+// pages writable first, then restore. Called on success *and* failure
+// paths so nothing keeps referencing stale header data.
+static void wipe_resident_blob(volatile uint8_t *wipe_start, uint64_t wipe_len) {
+  uintptr_t wipe_lo = page_floor((uintptr_t)wipe_start);
+  uintptr_t wipe_end = (uintptr_t)wipe_start + (uintptr_t)wipe_len;
+  size_t prot_len = (size_t)(wipe_end - wipe_lo);
+  if (sys_mprotect((void *)wipe_lo, prot_len, PROT_READ | PROT_WRITE) == 0) {
+    memset8((void *)wipe_start, 0, (size_t)wipe_len);
+    (void)sys_mprotect((void *)wipe_lo, prot_len, PROT_READ | PROT_EXEC);
+  }
+}
+
 static int is_compatible_elf(const uint8_t *data, uint16_t want_machine) {
   const Elf_Ehdr *eh = (const Elf_Ehdr *)data;
   if (eh->e_ident[0] != ELFMAG0 || eh->e_ident[1] != ELFMAG1 || eh->e_ident[2] != ELFMAG2 || eh->e_ident[3] != ELFMAG3) {
@@ -899,7 +951,129 @@ static int map_elf(const uint8_t *data, uint64_t data_len, struct mapped_elf *ou
   return 1;
 }
 
-static int mmap_file_ro(const char *path, uint8_t **data, uint64_t *data_len) {
+static int map_elf_file_backed(int fd, const uint8_t *hdr, uint64_t data_len, struct mapped_elf *out) {
+  const Elf_Ehdr *eh = (const Elf_Ehdr *)hdr;
+  if (eh->e_phoff == 0 || eh->e_phentsize != sizeof(Elf_Phdr) || eh->e_phnum == 0) {
+    return 0;
+  }
+  if ((uint64_t)eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(Elf_Phdr) > data_len) {
+    return 0;
+  }
+
+  const Elf_Phdr *ph = (const Elf_Phdr *)(hdr + (size_t)eh->e_phoff);
+  uint64_t min_vaddr = UINT64_MAX;
+  uint64_t max_vaddr_end = 0;
+  const Elf_Phdr *ph_off0 = NULL;
+
+  for (uint16_t i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD) {
+      continue;
+    }
+    if (ph[i].p_offset == 0) {
+      ph_off0 = &ph[i];
+    }
+    if (ph[i].p_vaddr < min_vaddr) {
+      min_vaddr = ph[i].p_vaddr;
+    }
+    uint64_t end = (uint64_t)ph[i].p_vaddr + (uint64_t)ph[i].p_memsz;
+    if (end > max_vaddr_end) {
+      max_vaddr_end = end;
+    }
+  }
+  if (min_vaddr == UINT64_MAX || max_vaddr_end == 0 || !ph_off0) {
+    return 0;
+  }
+
+  uint64_t map_lo = page_floor(min_vaddr);
+  uint64_t map_hi = page_ceil(max_vaddr_end);
+  uint64_t map_sz = map_hi - map_lo;
+  if (map_hi > (uint64_t)UINTPTR_MAX || map_sz > (uint64_t)SIZE_MAX) {
+    return 0;
+  }
+
+  // Reserve the address range with a whole-file PROT_NONE mapping, the way
+  // the kernel does for ET_DYN images. Segment mappings then replace parts
+  // of it with MAP_FIXED; the gaps stay file-backed and PROT_NONE, exactly
+  // like a normally-executed interpreter. /proc/pid/maps shows the ld-linux
+  // path instead of anonymous memory.
+  uint8_t *mapping = (uint8_t *)sys_mmap(NULL, (size_t)map_sz, PROT_NONE, MAP_PRIVATE, fd, 0);
+  if (is_syscall_err_ptr(mapping)) {
+    return 0;
+  }
+
+  uint8_t *base = mapping - (uintptr_t)map_lo;
+
+  for (uint16_t i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD) {
+      continue;
+    }
+    if ((uint64_t)ph[i].p_offset + (uint64_t)ph[i].p_filesz > data_len) {
+      return 0;
+    }
+
+    int prot = 0;
+    if (ph[i].p_flags & PF_R) prot |= PROT_READ;
+    if (ph[i].p_flags & PF_W) prot |= PROT_WRITE;
+    if (ph[i].p_flags & PF_X) prot |= PROT_EXEC;
+
+    uint64_t seg_page = page_floor((uint64_t)ph[i].p_vaddr);
+    // p_vaddr is congruent to p_offset modulo the page size, so this file
+    // offset is page-aligned.
+    uint64_t off_page = (uint64_t)ph[i].p_offset - ((uint64_t)ph[i].p_vaddr - seg_page);
+
+    // Map the file-backed portion covering p_filesz (rounded up to a page
+    // boundary), replacing the reservation.
+    uint64_t file_end = (uint64_t)ph[i].p_vaddr + (uint64_t)ph[i].p_filesz;
+    uint64_t file_map_end = page_ceil(file_end);
+    uint64_t file_map_len = file_map_end - seg_page;
+    if (file_map_len) {
+      void *seg = sys_mmap(base + (uintptr_t)seg_page, (size_t)file_map_len, prot, MAP_PRIVATE | MAP_FIXED, fd, off_page);
+      if (is_syscall_err_ptr(seg)) {
+        return 0;
+      }
+    }
+
+    // Flush caches only over the mapped segment pages: the PROT_NONE gap
+    // pages between segments fault on dc cvau on some cores/hypervisors.
+#if defined(__aarch64__)
+    clear_cache(base + (uintptr_t)seg_page, base + (uintptr_t)file_map_end);
+#endif
+    if ((uint64_t)ph[i].p_memsz > (uint64_t)ph[i].p_filesz) {
+      // Zero the tail of the partial page after p_filesz, like the kernel's
+      // padzero(). The mapping is private, so this is a COW write.
+      if (file_end != file_map_end && file_map_len) {
+        uint8_t *bss = base + (uintptr_t)file_end;
+        uint64_t bss_len = file_map_end - file_end;
+        if (sys_mprotect(base + (uintptr_t)seg_page, (size_t)file_map_len, prot | PROT_WRITE) != 0) {
+          return 0;
+        }
+        memset8(bss, 0, (size_t)bss_len);
+        if (sys_mprotect(base + (uintptr_t)seg_page, (size_t)file_map_len, prot) != 0) {
+          return 0;
+        }
+      }
+      // Anonymous zero pages for the rest of the BSS, like set_brk().
+      uint64_t mem_end = page_ceil((uint64_t)ph[i].p_vaddr + (uint64_t)ph[i].p_memsz);
+      if (mem_end > file_map_end) {
+        void *bss = sys_mmap(base + (uintptr_t)file_map_end, (size_t)(mem_end - file_map_end), prot,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (is_syscall_err_ptr(bss)) {
+          return 0;
+        }
+      }
+    }
+  }
+
+  out->base = base;
+  out->machine = eh->e_machine;
+  out->phentsize = eh->e_phentsize;
+  out->phnum = eh->e_phnum;
+  out->phdr = (uintptr_t)(base + (uintptr_t)ph_off0->p_vaddr + (uintptr_t)eh->e_phoff);
+  out->entry = (uintptr_t)(base + (uintptr_t)eh->e_entry);
+  return 1;
+}
+
+static int mmap_file_ro_fd(const char *path, int *fd_out, uint8_t **data, uint64_t *data_len) {
   long fd = sys_openat(AT_FDCWD, path, O_RDONLY, 0);
   if (fd < 0) {
     return 0;
@@ -913,29 +1087,102 @@ static int mmap_file_ro(const char *path, uint8_t **data, uint64_t *data_len) {
   (void)sys_lseek((int)fd, 0, SEEK_SET);
 
   uint8_t *mapping = (uint8_t *)sys_mmap(NULL, (size_t)sz, PROT_READ, MAP_PRIVATE, (int)fd, 0);
-  (void)sys_close((int)fd);
-
   if (is_syscall_err_ptr(mapping)) {
+    (void)sys_close((int)fd);
     return 0;
   }
 
+  *fd_out = (int)fd;
   *data = mapping;
   *data_len = (uint64_t)sz;
   return 1;
 }
 
-static int read_auxv(uint8_t *buf, size_t buf_len, size_t *out_len) {
-  long fd = sys_openat(AT_FDCWD, path_auxv, O_RDONLY, 0);
-  if (fd < 0) {
+// Walk the current stack to locate the kernel-built auxv (no file reads).
+// sp_at_entry is the stack pointer captured at entry. When stage0 is entered
+// as raw shellcode (kernel entry), the initial stack (argc/argv/envp/auxv)
+// is live at sp. When a host program calls stage0 as a normal C function, sp
+// sits deep inside the same stack with the initial stack still mapped above.
+// The kernel-built auxv lives near the TOP of the stack (above env strings).
+// Scan direction matters: scanning up from sp can stop at stale auxv copies
+// that glibc/bash leave inside environment data (they validate perfectly but
+// carry wrong addresses). So first probe upward with mincore to find the end
+// of the stack mapping, then scan downward from the stack top: the first
+// well-formed auxv found (AT_PHDR present, AT_PHENT == sizeof(Elf_Phdr),
+// sane AT_PAGESZ, at least 8 pairs) is the kernel's original, which is also
+// the highest copy on the stack. Probing stops at the first unmapped page,
+// so emulation layers (e.g. Rosetta) that map extra regions elsewhere never
+// confuse the scan.
+static int read_auxv_from_stack(const uintptr_t *sp_at_entry, uint8_t *buf, size_t buf_len, size_t *out_len) {
+  uintptr_t sp = (uintptr_t)sp_at_entry;
+  uintptr_t probe = page_floor(sp);
+  unsigned char vec[STACK_SCAN_PAGES];
+  for (;;) {
+    if (sys_mincore((void *)probe, PAGE_SIZE, vec) != 0) {
+      break;
+    }
+    probe += PAGE_SIZE;
+    if (probe - sp > STACK_SCAN_LIMIT) {
+      break;
+    }
+  }
+  if (probe <= sp + 2 * sizeof(uintptr_t)) {
     return 0;
   }
-  long n = sys_read((int)fd, buf, buf_len);
-  (void)sys_close((int)fd);
-  if (n <= 0) {
-    return 0;
+  uintptr_t stack_hi = probe; // first unmapped page above sp
+
+  size_t max_pairs = buf_len / (2 * sizeof(uintptr_t));
+  if (max_pairs > 64) {
+    max_pairs = 64;
   }
-  *out_len = (size_t)n;
-  return 1;
+  size_t word = sizeof(uintptr_t);
+  for (uintptr_t p = stack_hi - 2 * word; p >= sp; p -= word) {
+    const uintptr_t *q = (const uintptr_t *)(const void *)p;
+    if (q[0] != AT_NULL || q[1] != 0) {
+      continue;
+    }
+    uintptr_t pairs_addr = p;
+    size_t count = 0;
+    int have_phdr = 0;
+    uintptr_t pagesz = 0;
+    uintptr_t phent = 0;
+    while (count < max_pairs && pairs_addr >= sp + 2 * word) {
+      const uintptr_t *t = (const uintptr_t *)(const void *)(pairs_addr - 2 * word);
+      uintptr_t tag = t[0];
+      if (tag > 64) {
+        break;
+      }
+      if (tag == AT_PHDR) {
+        have_phdr = 1;
+      } else if (tag == AT_PHENT) {
+        phent = t[1];
+      } else if (tag == AT_PAGESZ) {
+        pagesz = t[1];
+      }
+      pairs_addr -= 2 * word;
+      count++;
+    }
+    if (count < 8 || !have_phdr) {
+      continue;
+    }
+    if (phent != sizeof(Elf_Phdr)) {
+      continue;
+    }
+    if (pagesz != 4096 && pagesz != 16384 && pagesz != 65536) {
+      continue;
+    }
+    const uintptr_t *src = (const uintptr_t *)(const void *)pairs_addr;
+    uintptr_t *dst = (uintptr_t *)(void *)buf;
+    for (size_t i = 0; i < count; i++) {
+      dst[i * 2 + 0] = src[i * 2 + 0];
+      dst[i * 2 + 1] = src[i * 2 + 1];
+    }
+    dst[count * 2 + 0] = AT_NULL;
+    dst[count * 2 + 1] = 0;
+    *out_len = (count + 1) * 2 * sizeof(uintptr_t);
+    return 1;
+  }
+  return 0;
 }
 
 static uintptr_t *build_stack(uintptr_t stack_top, const struct mapped_elf *exe, const struct mapped_elf *interp, const uint8_t *auxv_buf,
@@ -976,6 +1223,11 @@ static uintptr_t *build_stack(uintptr_t stack_top, const struct mapped_elf *exe,
         have_base = 1;
         val = (uintptr_t)interp->base;
         break;
+      case AT_SECURE:
+        // Never inherit AT_SECURE=1 from the host (e.g. when the runner is a
+        // setuid binary); glibc's rtld scrubbing would crash the payload.
+        val = 0;
+        break;
       case AT_PHDR:
         have_phdr = 1;
         val = exe->phdr;
@@ -996,6 +1248,9 @@ static uintptr_t *build_stack(uintptr_t stack_top, const struct mapped_elf *exe,
         have_pagesz = 1;
         // Keep the host page size, but fall back to our constant if it is 0.
         if (val == 0) val = PAGE_SIZE;
+        break;
+      case AT_SYSINFO_EHDR:
+        // Keep the host vDSO pointer for now (bisect).
         break;
       default:
         break;
@@ -1037,31 +1292,60 @@ static uintptr_t *build_stack(uintptr_t stack_top, const struct mapped_elf *exe,
   return sp;
 }
 
-__attribute__((section(".text._start"), noreturn)) void _start(void) {
+// Capture the current stack pointer and pass it to the loader. stage0
+// is entered as raw shellcode, so the kernel-built stack (argc/argv/envp/auxv
+// of the host) is still mapped above us; read_auxv_from_stack scans it for
+// auxv instead of reading /proc/self/auxv. The captured sp does not need to
+// be the exact entry sp: any sp on the same stack works.
+#if defined(__x86_64__)
+static inline uintptr_t current_sp(void) {
+  uintptr_t sp;
+  __asm__ volatile("movq %%rsp, %0" : "=r"(sp)::"memory");
+  return sp;
+}
+#elif defined(__aarch64__)
+static inline uintptr_t current_sp(void) {
+  uintptr_t sp;
+  __asm__ volatile("mov %0, sp" : "=r"(sp)::"memory");
+  return sp;
+}
+#elif defined(__i386__)
+static inline uintptr_t current_sp(void) {
+  uintptr_t sp;
+  __asm__ volatile("movl %%esp, %0" : "=r"(sp)::"memory");
+  return sp;
+}
+#endif
+
+__attribute__((noreturn)) static void stage0_main(const uintptr_t *sp_at_entry) {
   // Ensure the embedded header and string constants are kept.
   keep_ptr(&g_msda);
-  keep_ptr(path_auxv);
   keep_ptr(path_ld_linux);
   keep_ptr(path_ld_linux_alt);
 
   DBG("stage0: enter\n");
 
   if (g_msda.arch != MSDA_ARCH_ID || g_msda.version != 1) {
-    sys_exit_group(121);
+    sys_exit_group(MSDA_EXIT);
   }
   if (g_msda.payload_len == 0 || g_msda.payload_len > (uint64_t)(256ull * 1024ull * 1024ull)) {
-    sys_exit_group(122);
+    sys_exit_group(MSDA_EXIT);
   }
 
   const uint8_t *payload = (const uint8_t *)(&g_msda + 1);
   uint64_t payload_len = g_msda.payload_len;
+  // Capture the embedded blob range before anything reassigns payload/payload_len,
+  // so the wipe below always covers the resident copy regardless of compression.
+  volatile uint8_t *wipe_start = (volatile uint8_t *)&g_msda;
+  uint64_t wipe_len = sizeof(g_msda) + payload_len;
   uint8_t *depacked = NULL;
   uint64_t depacked_len = 0;
 
   // If the payload starts with an AP32 safe header, depack it before mapping as an ELF.
   if (is_ap32_safe(payload, payload_len)) {
     if (!depack_ap32_safe(payload, payload_len, &depacked, &depacked_len)) {
-      sys_exit_group(123);
+      wipe_resident_blob(wipe_start, wipe_len);
+      sys_exit_group(MSDA_EXIT);
     }
     payload = depacked;
     payload_len = depacked_len;
@@ -1069,48 +1353,68 @@ __attribute__((section(".text._start"), noreturn)) void _start(void) {
 
   // Sanity: payload must start with an ELF header.
   if (!is_compatible_elf(payload, 0)) {
-    sys_exit_group(123);
+    wipe_resident_blob(wipe_start, wipe_len);
+    sys_exit_group(MSDA_EXIT);
   }
 
   DBG("stage0: payload ok\n");
 
   struct mapped_elf exe = {0};
   if (!map_elf(payload, payload_len, &exe)) {
-    sys_exit_group(124);
+    wipe_resident_blob(wipe_start, wipe_len);
+    sys_exit_group(MSDA_EXIT);
   }
 
   if (depacked) {
     (void)sys_munmap(depacked, (size_t)depacked_len);
   }
 
+  // Wipe the resident blob now that the payload ELF is mapped elsewhere.
+  // The wipe starts at g_msda, which the linker script places last;
+  // stage0's own .text and strings stay live.
+  wipe_resident_blob(wipe_start, wipe_len);
+
   DBG("stage0: exe mapped\n");
 
   // Map the system dynamic loader into memory.
   uint8_t *ld_file = NULL;
   uint64_t ld_file_len = 0;
-  if (!mmap_file_ro(path_ld_linux, &ld_file, &ld_file_len)) {
-    if (!mmap_file_ro(path_ld_linux_alt, &ld_file, &ld_file_len)) {
-      sys_exit_group(125);
-    }
+  long fd_ld = -1;
+  int have_ld = 0;
+  if (mmap_file_ro_fd(path_ld_linux, (int *)&fd_ld, &ld_file, &ld_file_len)) {
+    have_ld = 1;
+  } else if (mmap_file_ro_fd(path_ld_linux_alt, (int *)&fd_ld, &ld_file, &ld_file_len)) {
+    have_ld = 1;
+  }
+  if (!have_ld) {
+    sys_exit_group(MSDA_EXIT);
   }
 
   if (!is_compatible_elf(ld_file, exe.machine)) {
-    sys_exit_group(126);
+    (void)sys_munmap(ld_file, (size_t)ld_file_len);
+    (void)sys_close((int)fd_ld);
+    sys_exit_group(MSDA_EXIT);
   }
 
   struct mapped_elf interp = {0};
-  if (!map_elf(ld_file, ld_file_len, &interp)) {
-    sys_exit_group(127);
+  if (!map_elf_file_backed((int)fd_ld, ld_file, ld_file_len, &interp)) {
+    (void)sys_munmap(ld_file, (size_t)ld_file_len);
+    (void)sys_close((int)fd_ld);
+    sys_exit_group(MSDA_EXIT);
   }
   (void)sys_munmap(ld_file, (size_t)ld_file_len);
+  (void)sys_close((int)fd_ld);
+  // The interpreter is now mapped file-backed from its ld-linux path, so
+  // /proc/pid/maps looks like a normally-executed interpreter.
 
   DBG("stage0: ld mapped\n");
 
-  // Read auxv from /proc/self/auxv.
+  // Read auxv by walking the initial (kernel-built) stack. No /proc reads,
+  // so no openat("/proc/self/auxv") in strace.
   uint8_t auxv_buf[4096];
   size_t auxv_len = 0;
-  if (!read_auxv(auxv_buf, sizeof(auxv_buf), &auxv_len)) {
-    sys_exit_group(128);
+  if (!read_auxv_from_stack(sp_at_entry, auxv_buf, sizeof(auxv_buf), &auxv_len)) {
+    sys_exit_group(MSDA_EXIT);
   }
 
   DBG("stage0: auxv ok\n");
@@ -1119,7 +1423,7 @@ __attribute__((section(".text._start"), noreturn)) void _start(void) {
   size_t stack_sz = 2048u * PAGE_SIZE;
   uint8_t *stack_mapping = (uint8_t *)sys_mmap(NULL, stack_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0);
   if (is_syscall_err_ptr(stack_mapping)) {
-    sys_exit_group(129);
+    sys_exit_group(MSDA_EXIT);
   }
 
   uintptr_t stack_top = (uintptr_t)stack_mapping + (uintptr_t)stack_sz - PAGE_SIZE;
@@ -1136,5 +1440,9 @@ __attribute__((section(".text._start"), noreturn)) void _start(void) {
 
   DBG("stage0: jumping to ld\n");
   jump_with_stack(interp.entry, new_sp);
-  sys_exit_group(130);
+  sys_exit_group(MSDA_EXIT);
+}
+
+__attribute__((section(".text._start"), noreturn)) void _start(void) {
+  stage0_main((const uintptr_t *)current_sp());
 }
