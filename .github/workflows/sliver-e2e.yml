@@ -1,0 +1,94 @@
+name: Sliver mTLS end-to-end
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sliver-e2e-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  sliver-e2e:
+    name: Sliver mTLS (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out malasada
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Sliver
+        uses: actions/checkout@v5
+        with:
+          repository: BishopFox/sliver
+          ref: 9c722840c7a5c792f0376434d2f2cc01313a9e3d
+          path: .cache/sliver
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: .cache/sliver/go.mod
+          cache-dependency-path: |
+            go.sum
+            .cache/sliver/go.sum
+
+      - name: Install Zig for stage0 generation
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$TARGET_ARCH" in
+            amd64) zig_arch=x86_64; zig_sha=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 ;;
+            arm64) zig_arch=aarch64; zig_sha=958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f ;;
+            *) echo "Unsupported architecture: $TARGET_ARCH" >&2; exit 1 ;;
+          esac
+          zig_dir="$RUNNER_TEMP/malasada-zig"
+          zig_archive="$RUNNER_TEMP/malasada-zig.tar.xz"
+          curl --fail --show-error --location --retry 3 \
+            "https://ziglang.org/download/0.15.2/zig-${zig_arch}-linux-0.15.2.tar.xz" \
+            -o "$zig_archive"
+          printf '%s  %s\n' "$zig_sha" "$zig_archive" | sha256sum --check
+          mkdir -p "$zig_dir"
+          tar -xJf "$zig_archive" --strip-components=1 -C "$zig_dir"
+          echo "$zig_dir" >> "$GITHUB_PATH"
+
+      - name: Regenerate stage0 from source
+        run: go generate ./...
+
+      - name: Build and run Sliver mTLS session test
+        env:
+          MALASADA_TEST_ARCH: ${{ matrix.arch }}
+          SLIVER_DIR: ${{ github.workspace }}/.cache/sliver
+          SLIVER_E2E_LOG_DIR: ${{ github.workspace }}/testdata/sliver/results
+        run: |
+          set -euo pipefail
+          mkdir -p "$SLIVER_E2E_LOG_DIR"
+          bash testdata/sliver/run.sh 2>&1 | tee "$SLIVER_E2E_LOG_DIR/e2e.log"
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sliver-e2e-logs-${{ matrix.arch }}
+          path: testdata/sliver/results/*.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -31,3 +31,4 @@ testdata/**/*.bin
 testdata/runner/runner
 testdata/runner/runner.exe
 testdata/e2e/rust/target/
+testdata/sliver/results/

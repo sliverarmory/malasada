@@ -109,3 +109,36 @@ Cross-architecture local execution requires Docker emulation support (included
 in Docker Desktop). The default Docker build target, `test`, also runs the
 suite during the build; use the commands above to ensure execution is never
 skipped because of Docker's build cache.
+
+## Sliver mTLS End-to-End Test
+
+The separate [Sliver workflow](.github/workflows/sliver-e2e.yml) runs on every
+pull request and push to `main`, and can also be started manually. It executes
+natively on Linux `amd64` and `arm64` using a pinned Sliver source revision.
+Each job regenerates stage0 from source, builds the current malasada CLI, and
+starts an isolated Sliver server with listeners bound to loopback.
+
+Sliver generates a session shared library exporting `StartW`. The test converts
+that `.so` with the current malasada CLI, executes the resulting uncompressed
+blob through the C runner, and requires an mTLS session from that runner with
+the expected architecture. It then calls Sliver's `ping` RPC and checks that
+the returned nonce matches. A connection timeout, runner crash, or failed ping
+fails the job. CI retains only test logs as artifacts.
+
+To run locally on a matching Linux host, install GCC, make, Zig 0.15+, and the Go
+version required by Sliver's `go.mod`. Internet access is required to download
+Sliver's build assets and Go dependencies. Use a separate, clean Sliver checkout:
+
+```bash
+git clone https://github.com/BishopFox/sliver.git .cache/sliver
+git -C .cache/sliver checkout 9c722840c7a5c792f0376434d2f2cc01313a9e3d
+make stage0
+SLIVER_DIR="$PWD/.cache/sliver" MALASADA_TEST_ARCH=amd64 \
+  bash testdata/sliver/run.sh
+```
+
+Use `MALASADA_TEST_ARCH=arm64` on an arm64 host. The script builds the test driver
+against Sliver's vendored dependencies without adding them to malasada's Go
+module. Server state, credentials, payloads, and executables use temporary
+directories and are removed when the test finishes. Logs default to
+`testdata/sliver/results`; override that location with `SLIVER_E2E_LOG_DIR`.
