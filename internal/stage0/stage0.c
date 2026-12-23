@@ -403,7 +403,10 @@ static inline void jump_with_stack(uintptr_t dest, uintptr_t *new_stack) {
 static inline void clear_cache(void *start, void *end) {
   // Flush both I-cache and D-cache for the range, like compiler-rt's
   // __clear_cache, but without pulling in compiler-rt (nostdlib build).
-  uintptr_t lo = (uintptr_t)start & ~7ull;
+  // The blob may be mapped at any alignment (shellcode encoders pre-pend
+  // decoder stubs), so round down to a cacheline: some cores/hypervisors
+  // fault with SIGBUS on misaligned dc cvau/ic ivau.
+  uintptr_t lo = (uintptr_t)start & ~63ull;
   uintptr_t hi = (uintptr_t)end;
   for (uintptr_t p = lo; p < hi; p += 64) {
     __asm__ volatile("dc cvau, %0" ::"r"(p) : "memory");
@@ -784,6 +787,13 @@ static int depack_ap32_safe(const uint8_t *src, uint64_t src_len, uint8_t **out_
 static void *memcpy8(void *dst, const void *src, size_t n) {
   uint8_t *d = (uint8_t *)dst;
   const uint8_t *s = (const uint8_t *)src;
+  // The blob may be mapped at any alignment (shellcode encoders pre-pend
+  // decoder stubs), so never let the compiler widen these accesses.
+  // Vectorized loads/stores fault with SIGBUS (BUS_ADRALN) when the
+  // pointers are not naturally aligned for the wider access.
+#ifdef __clang__
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
   for (size_t i = 0; i < n; i++) {
     d[i] = s[i];
   }
@@ -793,6 +803,9 @@ static void *memcpy8(void *dst, const void *src, size_t n) {
 static void *memset8(void *dst, int c, size_t n) {
   uint8_t *d = (uint8_t *)dst;
   uint8_t v = (uint8_t)c;
+#ifdef __clang__
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
   for (size_t i = 0; i < n; i++) {
     d[i] = v;
   }
