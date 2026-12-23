@@ -20,7 +20,7 @@ env:
 jobs:
   stage0:
     name: Generate stage0 (zig)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - name: Check Out Code
@@ -129,7 +129,7 @@ jobs:
   build-darwin:
     name: Build CLI (darwin/${{ matrix.goarch }})
     needs: stage0
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     strategy:
       fail-fast: false
