@@ -1,17 +1,10 @@
 name: Sliver end-to-end matrix
 
 on:
-  pull_request:
-  push:
-    branches: [main]
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
-
-concurrency:
-  group: sliver-e2e-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
 
 jobs:
   sliver-e2e:
@@ -51,28 +44,8 @@ jobs:
             go.sum
             .cache/sliver/go.sum
 
-      - name: Install Zig for stage0 generation
-        env:
-          TARGET_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          case "$TARGET_ARCH" in
-            amd64) zig_arch=x86_64; zig_sha=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 ;;
-            arm64) zig_arch=aarch64; zig_sha=958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f ;;
-            *) echo "Unsupported architecture: $TARGET_ARCH" >&2; exit 1 ;;
-          esac
-          zig_dir="$RUNNER_TEMP/malasada-zig"
-          zig_archive="$RUNNER_TEMP/malasada-zig.tar.xz"
-          curl --fail --show-error --location --retry 3 \
-            "https://ziglang.org/download/0.15.2/zig-${zig_arch}-linux-0.15.2.tar.xz" \
-            -o "$zig_archive"
-          printf '%s  %s\n' "$zig_sha" "$zig_archive" | sha256sum --check
-          mkdir -p "$zig_dir"
-          tar -xJf "$zig_archive" --strip-components=1 -C "$zig_dir"
-          echo "$zig_dir" >> "$GITHUB_PATH"
-
-      - name: Regenerate stage0 from source
-        run: go generate ./...
+      - name: Install shared stage0 artifact
+        uses: ./.github/actions/install-stage0
 
       - name: Build and run Sliver transport and compression matrix
         env:

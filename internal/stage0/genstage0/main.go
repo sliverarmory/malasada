@@ -7,14 +7,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 func main() {
 	var (
-		zigPath string
-		outDir  string
+		zigPath        string
+		zigVersionFile string
+		outDir         string
 	)
 	flag.StringVar(&zigPath, "zig", "", "Path to zig binary (default: from PATH)")
+	flag.StringVar(&zigVersionFile, "zig-version-file", ".zig-version", "Path to the pinned Zig version file")
 	flag.StringVar(&outDir, "out", "", "Output directory (required)")
 	flag.Parse()
 
@@ -29,6 +32,21 @@ func main() {
 			fatalf("zig not found in PATH")
 		}
 		zig = p
+	}
+	versionBytes, err := os.ReadFile(zigVersionFile)
+	if err != nil {
+		fatalf("read pinned Zig version: %v", err)
+	}
+	expectedVersion := strings.TrimSpace(string(versionBytes))
+	if expectedVersion == "" {
+		fatalf("empty pinned Zig version in %s", zigVersionFile)
+	}
+	versionOutput, err := exec.Command(zig, "version").Output()
+	if err != nil {
+		fatalf("zig version: %v", err)
+	}
+	if version := strings.TrimSpace(string(versionOutput)); version != expectedVersion {
+		fatalf("Zig %s does not match pinned version %s; install it with scripts/install-zig.sh", version, expectedVersion)
 	}
 
 	stage0C := filepath.Join(outDir, "stage0.c")

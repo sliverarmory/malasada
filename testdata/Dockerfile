@@ -1,29 +1,32 @@
 # syntax=docker/dockerfile:1
 ARG GO_VERSION=1.25.6
+ARG STAGE0_SOURCE=stage0
 
 # Zig runs on the builder's architecture and generates all three loader blobs.
 # Testing linux/386 therefore does not require a 32-bit Zig distribution.
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS stage0
-ARG BUILDARCH
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils \
   && rm -rf /var/lib/apt/lists/*
-RUN set -eu; \
-    case "$BUILDARCH" in \
-      amd64) zig_arch=x86_64; zig_sha=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 ;; \
-      arm64) zig_arch=aarch64; zig_sha=958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f ;; \
-      *) echo "Unsupported builder architecture: $BUILDARCH" >&2; exit 1 ;; \
-    esac; \
-    curl --fail --show-error --location --retry 3 \
-      "https://ziglang.org/download/0.15.2/zig-${zig_arch}-linux-0.15.2.tar.xz" -o /tmp/zig.tar.xz; \
-    echo "$zig_sha  /tmp/zig.tar.xz" | sha256sum --check; \
-    mkdir /opt/zig; \
-    tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig; \
-    rm /tmp/zig.tar.xz
-ENV PATH="/opt/zig:${PATH}"
 WORKDIR /src
+COPY .zig-version ./
+COPY scripts/install-zig.sh scripts/zig-sha256.txt ./scripts/
+RUN bash scripts/install-zig.sh /opt/zig
+ENV PATH="/opt/zig:${PATH}"
 COPY go.mod go.sum ./
 COPY internal/stage0 ./internal/stage0
-RUN go run ./internal/stage0/genstage0 -out ./internal/stage0
+RUN go run ./internal/stage0/genstage0 -out ./internal/stage0 \
+  && cd internal/stage0 \
+  && sha256sum --binary stage0_linux_386.bin stage0_linux_amd64.bin stage0_linux_arm64.bin > SHA256SUMS
+
+# CI supplies the exact blobs produced by its shared generation job. Requiring
+# the manifest prevents accidentally falling back to the committed binaries.
+FROM scratch AS stage0-artifact
+COPY internal/stage0/stage0_linux_386.bin /src/internal/stage0/
+COPY internal/stage0/stage0_linux_amd64.bin /src/internal/stage0/
+COPY internal/stage0/stage0_linux_arm64.bin /src/internal/stage0/
+COPY internal/stage0/SHA256SUMS /src/internal/stage0/
+
+FROM ${STAGE0_SOURCE} AS stage0-selected
 
 FROM golang:${GO_VERSION}-bookworm AS e2e
 ARG RUST_VERSION=1.93.0
@@ -53,9 +56,11 @@ RUN set -eu; \
 ENV CGO_ENABLED=1
 WORKDIR /src
 COPY . .
-COPY --from=stage0 /src/internal/stage0/stage0_linux_386.bin ./internal/stage0/
-COPY --from=stage0 /src/internal/stage0/stage0_linux_amd64.bin ./internal/stage0/
-COPY --from=stage0 /src/internal/stage0/stage0_linux_arm64.bin ./internal/stage0/
+COPY --from=stage0-selected /src/internal/stage0/stage0_linux_386.bin ./internal/stage0/
+COPY --from=stage0-selected /src/internal/stage0/stage0_linux_amd64.bin ./internal/stage0/
+COPY --from=stage0-selected /src/internal/stage0/stage0_linux_arm64.bin ./internal/stage0/
+COPY --from=stage0-selected /src/internal/stage0/SHA256SUMS ./internal/stage0/
+RUN cd internal/stage0 && sha256sum --check SHA256SUMS
 
 RUN CGO_ENABLED=0 go build -trimpath -o /usr/local/bin/malasada ./cli
 RUN mkdir -p /tmp/e2e \

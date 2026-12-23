@@ -1,0 +1,55 @@
+name: Generate stage0
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  stage0:
+    name: Generate shared stage0 artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Install pinned Zig
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/install-zig.sh "$RUNNER_TEMP/malasada-zig"
+          echo "$RUNNER_TEMP/malasada-zig" >> "$GITHUB_PATH"
+
+      - name: Generate and record stage0
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f internal/stage0/stage0_linux_*.bin
+          go generate ./...
+          zig_version=$(zig version)
+          commit=$(git rev-parse HEAD)
+          cd internal/stage0
+          sha256sum --binary stage0_linux_386.bin stage0_linux_amd64.bin stage0_linux_arm64.bin > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          printf 'commit=%s\nzig=%s\nbuilder=linux/amd64\n' "$commit" "$zig_version" > stage0-provenance.txt
+          cat stage0-provenance.txt SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload shared stage0
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage0-bins
+          path: |
+            internal/stage0/stage0_linux_386.bin
+            internal/stage0/stage0_linux_amd64.bin
+            internal/stage0/stage0_linux_arm64.bin
+            internal/stage0/SHA256SUMS
+            internal/stage0/stage0-provenance.txt
+          if-no-files-found: error
+          retention-days: 7

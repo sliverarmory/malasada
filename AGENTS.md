@@ -7,11 +7,11 @@ malasada converts a Linux ELF shared object (`.so`) into a position-independent 
 ```bash
 make            # build CLI (cross-compile friendly: forces CGO_ENABLED=0)
 make test       # go test ./...
-make stage0     # go generate ./... — regenerate embedded stage0 blobs (needs Zig 0.15+)
+make stage0     # go generate ./... — regenerate embedded stage0 blobs (needs pinned Zig 0.17.1)
 make docker-test-386  # end-to-end test in a linux/386 container
 ```
 
-- Building and testing require the three embedded `internal/stage0/stage0_linux_*.bin` blobs to exist; `make build`/`make test` fail with "Run: make stage0" if missing. `go generate ./...` (Zig required) regenerates them from `internal/stage0/stage0.c` + `linker.ld`.
+- Building and testing require the three embedded `internal/stage0/stage0_linux_*.bin` blobs to exist; `make build`/`make test` fail with "Run: make stage0" if missing. `go generate ./...` (pinned Zig required) regenerates them from `internal/stage0/stage0.c` + `linker.ld`.
 - Zig is only needed for `go generate`, Docker e2e tests, and building the test runner — not for building or unit-testing the CLI.
 
 ## Architecture
@@ -34,6 +34,7 @@ make docker-test-386  # end-to-end test in a linux/386 container
 
 - Embedded stage0 bytes may be read-only; `buildStage0` always copies before mutating — keep that pattern.
 - The Makefile forces `CGO_ENABLED=0` for reliable cross-compiles; don't add cgo dependencies to the CLI.
-- Release workflow (`.github/workflows/release.yml`) regenerates stage0 on macOS with brew Zig, then rebuilds CLI per-platform with fresh blobs — stage0 binaries are committed artifacts, regenerated centrally rather than per-platform.
+- `.zig-version` and `scripts/zig-sha256.txt` pin Zig and its official archive checksums; `scripts/install-zig.sh` installs it on Linux/macOS. The generator rejects other versions.
+- `e2e.yml` generates stage0 once via `stage0.yml` on Linux amd64, then both reusable e2e suites consume that checksum-verified artifact. Release calls this same validation workflow, builds every CLI from that artifact, and publishes only after both e2e suites and all builds pass. Local Docker tests regenerate by default; `STAGE0_SOURCE=stage0-artifact` requires supplied blobs and `SHA256SUMS`.
 - Payload length is patched into stage0 (`patchStage0PayloadLen`); compression wraps the `.so` payload in aPLib that stage0 depacks before loading.
 - Loader behavior in stage0 (`internal/stage0/stage0.c`): all loader failures exit with the single code 127; the resident msda header + payload bytes are wiped on every exit path (success and failure); auxv is obtained by scanning the host's initial kernel-built stack (mincore probing up to the stack top, then scanning down for a well-formed auxv) rather than reading `/proc/self/auxv` — AT_SECURE is forced to 0 so a setuid host cannot trigger glibc's rtld scrubbing. Known limitation: payload segments mapped `PF_W|PF_X` stay RWX in `/proc/pid/maps` (Go c-shared payloads have one); a full W^X split would require payload cooperation and is a documented follow-up.

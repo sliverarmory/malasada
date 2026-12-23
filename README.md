@@ -15,7 +15,7 @@ This project intentionally avoids `memfd` (`memfd_create`, `execveat` on memfd, 
 Requirements:
 
 - Go 1.25.6+
-- Zig 0.15+ (required for `go generate` and cross-architecture unit tests)
+- Zig 0.17.1 (pinned in `.zig-version`; required for `go generate` and cross-architecture unit tests)
 
 Build the CLI:
 
@@ -58,17 +58,32 @@ The repo embeds prebuilt `stage0` blobs:
 - `internal/stage0/stage0_linux_arm64.bin`
 - `internal/stage0/stage0_linux_386.bin`
 
+Install the pinned compiler on Linux or macOS (amd64/arm64):
+
+```bash
+bash scripts/install-zig.sh /tmp/malasada-zig
+export PATH="/tmp/malasada-zig:$PATH"
+```
+
+The installer verifies the official archive against `scripts/zig-sha256.txt`.
+`go generate` rejects a Zig version that differs from `.zig-version`.
 If you edit `internal/stage0/stage0.c` or `internal/stage0/linker.ld`, regenerate them:
 
 ```bash
 go generate ./...
 ```
 
-The CLI always uses the embedded `stage0` blobs (no Zig needed at runtime). To change `stage0`, edit `internal/stage0/stage0.c` and re-run:
+The CLI always uses the embedded `stage0` blobs; no Zig is needed to build the
+CLI or at runtime. Commit regenerated blobs alongside source changes.
 
-```bash
-go generate ./...
-```
+CI generates all three blobs once on Linux amd64, records their SHA-256 hashes
+and source/compiler provenance, and uploads one `stage0-bins` artifact. Both
+the language and Sliver e2e suites download and verify those exact bytes.
+The release workflow invokes the same validation workflow, then embeds the
+same artifact in every platform's CLI. Publication requires both complete e2e
+matrices and every CLI build to pass. Releases include the stage0 blobs,
+provenance, and checksums. Test and release jobs never regenerate their own
+copies.
 
 ## Docker Test Harness
 
@@ -86,9 +101,11 @@ Each execution must exit successfully and print its expected success marker.
 Crashes, missing output, and timeouts fail the test. Internet access and working
 DNS are required for the HTTP checks; outages are reported as test failures.
 
-`testdata/Dockerfile` pins the Go and Rust toolchains, regenerates all stage0 blobs
-from source with Zig 0.15.2, and builds native payloads and the C runner. CI uses
-native amd64/arm64 runners and an i386 container on amd64 for 32-bit coverage.
+`testdata/Dockerfile` pins the Go and Rust toolchains and builds native payloads
+and the C runner. Local builds regenerate stage0 with the shared Zig 0.17.1 pin.
+CI sets `STAGE0_SOURCE=stage0-artifact` to consume the downloaded blobs and their
+checksum manifest without regenerating. CI uses native amd64/arm64 runners and
+an i386 container on amd64 for 32-bit coverage.
 The image build is cacheable, but tests run in a fresh container every time.
 No local Go, Rust, or Zig installation is needed for these Docker tests.
 
@@ -112,11 +129,12 @@ skipped because of Docker's build cache.
 
 ## Sliver End-to-End Matrix
 
-The separate [Sliver workflow](.github/workflows/sliver-e2e.yml) runs on every
-pull request and push to `main`, and can also be started manually. It executes
-natively on Linux `amd64` and `arm64` using a pinned Sliver source revision.
-Each job regenerates stage0 from source, builds the current malasada CLI, and
-starts an isolated Sliver server with listeners bound to loopback.
+The reusable [Sliver workflow](.github/workflows/sliver-e2e.yml) is called by the
+[end-to-end workflow](.github/workflows/e2e.yml) on pull requests, pushes to
+`main`, manual runs, and release validation. It executes natively on Linux
+`amd64` and `arm64` using a pinned Sliver source revision. Each job verifies the
+shared stage0 artifact, builds the current malasada CLI, and starts an isolated
+Sliver server with listeners bound to loopback.
 
 Each architecture covers all 12 combinations of:
 
@@ -139,7 +157,7 @@ case. The driver continues through the remaining cases and exits unsuccessfully
 if any case fails. CI publishes a Markdown coverage summary and retains JSON
 coverage plus per-case logs, including failed cases.
 
-To run locally on a matching Linux host, install GCC, make, Zig 0.15+, and the Go
+To run locally on a matching Linux host, install GCC, make, the pinned Zig 0.17.1, and the Go
 version required by Sliver's `go.mod`. Internet access is required to download
 Sliver's build assets and Go dependencies. Use a separate, clean Sliver checkout:
 
