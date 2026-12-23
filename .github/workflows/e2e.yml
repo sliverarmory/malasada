@@ -1,0 +1,68 @@
+name: End-to-end
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: E2E (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          # The x86_64 Linux kernel runs 32-bit userspace natively.
+          - arch: '386'
+            runner: ubuntu-24.04
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build test image and shared libraries
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: testdata/Dockerfile
+          target: e2e
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: malasada-e2e:${{ matrix.arch }}
+          cache-from: type=gha,scope=e2e-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=e2e-${{ matrix.arch }}
+
+      - name: Run unit tests and execute all payloads
+        shell: bash
+        env:
+          E2E_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker run --rm --platform "linux/${E2E_ARCH}" \
+            -e "MALASADA_TEST_ARCH=${E2E_ARCH}" \
+            "malasada-e2e:${E2E_ARCH}" 2>&1 | tee e2e.log
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-log-${{ matrix.arch }}
+          path: e2e.log
+          if-no-files-found: ignore
+          retention-days: 7
