@@ -1,0 +1,15 @@
+[package]
+name = "malasada-e2e-rust"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ureq = { version = "=3.1.4", default-features = false, features = ["rustls"] }
+
+[profile.release]
+panic = "abort"

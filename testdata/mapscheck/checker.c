@@ -101,6 +101,8 @@ int main(int argc, char **argv) {
   int ld_ok = 0;
   int blob_found = 0;
   int blob_elf_magic = 0;
+  int blob_msda_magic = 0;
+  int blob_auxv_string = 0;
   unsigned long blob_lo = 0, blob_len = 0;
   while (fgets(line, sizeof(line), mf)) {
     fputs(line, stdout);
@@ -143,14 +145,17 @@ int main(int argc, char **argv) {
       int has_stage0 = (memmem(buf, done, "ld-linux-x86-64", strlen("ld-linux-x86-64")) != NULL);
       int has_auxv = (memmem(buf, done, "/proc/self/auxv", strlen("/proc/self/auxv")) != NULL);
       int has_elf = (memmem(buf, done, "\x7f" "ELF", 4) != NULL);
+      int has_msda = (memmem(buf, done, "MALASADA", strlen("MALASADA")) != NULL);
       if (has_stage0) {
-        printf("(stage0 blob candidate: 0x%lx-0x%lx len=%lu auxv=%d elf=%d)\n", lo, hi, len, has_auxv, has_elf);
+        printf("(stage0 blob candidate: 0x%lx-0x%lx len=%lu auxv=%d elf=%d msda=%d)\n", lo, hi, len, has_auxv, has_elf, has_msda);
       }
       if (has_stage0) {
         blob_found = 1;
         blob_lo = lo;
         blob_len = len;
         if (has_elf) blob_elf_magic = 1;
+        if (has_msda) blob_msda_magic = 1;
+        if (has_auxv) blob_auxv_string = 1;
       }
       free(buf);
     }
@@ -175,6 +180,18 @@ int main(int argc, char **argv) {
       rc = 1;
     } else {
       printf("PASS: blob region contains no \\x7fELF magic (payload bytes wiped)\n");
+    }
+    if (blob_msda_magic) {
+      printf("FAIL: blob region still contains the msda header magic (header not wiped)\n");
+      rc = 1;
+    } else {
+      printf("PASS: blob region contains no msda header magic (header wiped)\n");
+    }
+    if (blob_auxv_string) {
+      printf("FAIL: blob region still contains the /proc/self/auxv path string\n");
+      rc = 1;
+    } else {
+      printf("PASS: blob region contains no /proc/self/auxv path string\n");
     }
   }
 
