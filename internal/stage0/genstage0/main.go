@@ -98,6 +98,16 @@ func main() {
 		if t.zigTarget == "x86_64-linux-gnu" || t.zigTarget == "x86-linux-gnu" {
 			args = append(args, "-fpie", "-pie")
 		}
+		// aarch64 normally addresses data with adrp+add, whose immediate
+		// encodes the link-time low 12 bits of the target address. When the
+		// blob is copied into a mapping at a non-page-aligned offset (e.g.
+		// behind an encoder's decoder stub), those low bits point into the
+		// wrong place and stage0 reads garbage. The tiny code model keeps the
+		// whole blob within the +/-1MB adr range, so every reference stays a
+		// single pc-relative adr that is correct at any offset.
+		if t.zigTarget == "aarch64-linux-gnu" {
+			args = append(args, "-mcmodel=tiny")
+		}
 		if stage0Debug {
 			args = append(args, "-DMALASADA_STAGE0_DEBUG=1")
 		}
