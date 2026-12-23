@@ -1104,31 +1104,44 @@ static int mmap_file_ro_fd(const char *path, int *fd_out, uint8_t **data, uint64
 // as raw shellcode (kernel entry), the initial stack (argc/argv/envp/auxv)
 // is live at sp. When a host program calls stage0 as a normal C function, sp
 // sits deep inside the same stack with the initial stack still mapped above.
-// Either way the kernel-built auxv lives somewhere above sp on the same stack:
-// scan upward for an AT_NULL-terminated run of (tag, val) pairs with sane
-// small tags, AT_PHDR present, AT_PHENT == sizeof(Elf_Phdr), and AT_PAGESZ a
-// sane page size. The strict validation rejects strings and stack garbage, and
-// stopping at the first match keeps the scan inside the real stack (emulation
-// layers like Rosetta map extra executable regions above it).
+// The kernel-built auxv lives near the TOP of the stack (above env strings).
+// Scan direction matters: scanning up from sp can stop at stale auxv copies
+// that glibc/bash leave inside environment data (they validate perfectly but
+// carry wrong addresses). So first probe upward with mincore to find the end
+// of the stack mapping, then scan downward from the stack top: the first
+// well-formed auxv found (AT_PHDR present, AT_PHENT == sizeof(Elf_Phdr),
+// sane AT_PAGESZ, at least 8 pairs) is the kernel's original, which is also
+// the highest copy on the stack. Probing stops at the first unmapped page,
+// so emulation layers (e.g. Rosetta) that map extra regions elsewhere never
+// confuse the scan.
 static int read_auxv_from_stack(const uintptr_t *sp_at_entry, uint8_t *buf, size_t buf_len, size_t *out_len) {
   uintptr_t sp = (uintptr_t)sp_at_entry;
-  size_t word = sizeof(uintptr_t);
+  uintptr_t probe = page_floor(sp);
+  unsigned char vec[STACK_SCAN_PAGES];
+  for (;;) {
+    if (sys_mincore((void *)probe, PAGE_SIZE, vec) != 0) {
+      break;
+    }
+    probe += PAGE_SIZE;
+    if (probe - sp > STACK_SCAN_LIMIT) {
+      break;
+    }
+  }
+  if (probe <= sp + 2 * sizeof(uintptr_t)) {
+    return 0;
+  }
+  uintptr_t stack_hi = probe; // first unmapped page above sp
+
   size_t max_pairs = buf_len / (2 * sizeof(uintptr_t));
   if (max_pairs > 64) {
     max_pairs = 64;
   }
-  uintptr_t limit = sp + STACK_SCAN_LIMIT;
-
-  // Scan upward from sp for an AT_NULL terminator preceded by a well-formed
-  // auxv run. The kernel places auxv above argc/argv/envp, below the env
-  // strings; scanning up from any sp on the stack finds it before leaving the
-  // stack mapping.
-  for (uintptr_t p = sp; p + 2 * word <= limit; p += word) {
+  size_t word = sizeof(uintptr_t);
+  for (uintptr_t p = stack_hi - 2 * word; p >= sp; p -= word) {
     const uintptr_t *q = (const uintptr_t *)(const void *)p;
     if (q[0] != AT_NULL || q[1] != 0) {
       continue;
     }
-    // Walk backwards over (tag, val) pairs while tags look sane.
     uintptr_t pairs_addr = p;
     size_t count = 0;
     int have_phdr = 0;
@@ -1159,7 +1172,6 @@ static int read_auxv_from_stack(const uintptr_t *sp_at_entry, uint8_t *buf, size
     if (pagesz != 4096 && pagesz != 16384 && pagesz != 65536) {
       continue;
     }
-    // Copy the auxv (pairs + AT_NULL terminator) into buf, forward order.
     const uintptr_t *src = (const uintptr_t *)(const void *)pairs_addr;
     uintptr_t *dst = (uintptr_t *)(void *)buf;
     for (size_t i = 0; i < count; i++) {
