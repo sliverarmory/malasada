@@ -816,12 +816,31 @@ static inline int is_syscall_err_ptr(const void *p) { return (uintptr_t)p >= (ui
 // copy is not needed. The blob is mapped R+X by the runner, so make the
 // pages writable first, then restore. Called on success *and* failure
 // paths so nothing keeps referencing stale header data.
+//
+// The wipe code itself may share the page that holds g_msda when the blob
+// does not start page-aligned at offset 0 of its mapping (e.g. when a
+// shellcode encoder pre-pends a decoder stub). Skipping that page keeps
+// PROT_EXEC on the code we are running; the residue it leaves behind is
+// only non-code bytes of stage0's tail, and the payload ELF has already
+// been copied elsewhere by the time the wipe runs.
 static void wipe_resident_blob(volatile uint8_t *wipe_start, uint64_t wipe_len) {
+  uintptr_t code_page = page_floor((uintptr_t)wipe_resident_blob);
   uintptr_t wipe_lo = page_floor((uintptr_t)wipe_start);
   uintptr_t wipe_end = (uintptr_t)wipe_start + (uintptr_t)wipe_len;
+  // First byte that is safe to zero: never before wipe_start (stage0 keeps
+  // strings in .text right before g_msda), and past the code page when the
+  // wipe code shares the page that g_msda lands on.
+  uintptr_t zero_from = (uintptr_t)wipe_start;
+  if (wipe_lo == code_page) {
+    zero_from = page_ceil((uintptr_t)wipe_start);
+    wipe_lo = zero_from;
+  }
+  if (zero_from >= wipe_end) {
+    return;
+  }
   size_t prot_len = (size_t)(wipe_end - wipe_lo);
   if (sys_mprotect((void *)wipe_lo, prot_len, PROT_READ | PROT_WRITE) == 0) {
-    memset8((void *)wipe_start, 0, (size_t)wipe_len);
+    memset8((void *)zero_from, 0, (size_t)(wipe_end - zero_from));
     (void)sys_mprotect((void *)wipe_lo, prot_len, PROT_READ | PROT_EXEC);
   }
 }
