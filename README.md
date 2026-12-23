@@ -110,7 +110,7 @@ in Docker Desktop). The default Docker build target, `test`, also runs the
 suite during the build; use the commands above to ensure execution is never
 skipped because of Docker's build cache.
 
-## Sliver mTLS End-to-End Test
+## Sliver End-to-End Matrix
 
 The separate [Sliver workflow](.github/workflows/sliver-e2e.yml) runs on every
 pull request and push to `main`, and can also be started manually. It executes
@@ -118,12 +118,26 @@ natively on Linux `amd64` and `arm64` using a pinned Sliver source revision.
 Each job regenerates stage0 from source, builds the current malasada CLI, and
 starts an isolated Sliver server with listeners bound to loopback.
 
-Sliver generates a session shared library exporting `StartW`. The test converts
-that `.so` with the current malasada CLI, executes the resulting uncompressed
-blob through the C runner, and requires an mTLS session from that runner with
-the expected architecture. It then calls Sliver's `ping` RPC and checks that
-the returned nonce matches. A connection timeout, runner crash, or failed ping
-fails the job. CI retains only test logs as artifacts.
+Each architecture covers all 12 combinations of:
+
+| Dimension | Values |
+|---|---|
+| Transport | mTLS, WireGuard, HTTP |
+| Implant mode | Session, beacon |
+| Compression | None, aPLib (`--compress`) |
+
+That is 24 cases across Linux `amd64` and `arm64`. Sliver generates shared
+libraries exporting `StartW`; the current malasada CLI converts them into
+uncompressed and compressed blobs for execution through the C runner. Sliver's
+shellcode encoders are not part of this matrix.
+
+Every case must register from the expected runner PID, operating system,
+architecture, and transport, then return the exact nonce from Sliver's `ping`
+RPC. Beacon cases wait for the completed task response; queuing a task does not
+pass the test. Connection timeouts, runner crashes, and failed pings fail the
+case. The driver continues through the remaining cases and exits unsuccessfully
+if any case fails. CI publishes a Markdown coverage summary and retains JSON
+coverage plus per-case logs, including failed cases.
 
 To run locally on a matching Linux host, install GCC, make, Zig 0.15+, and the Go
 version required by Sliver's `go.mod`. Internet access is required to download
@@ -137,8 +151,12 @@ SLIVER_DIR="$PWD/.cache/sliver" MALASADA_TEST_ARCH=amd64 \
   bash testdata/sliver/run.sh
 ```
 
-Use `MALASADA_TEST_ARCH=arm64` on an arm64 host. The script builds the test driver
-against Sliver's vendored dependencies without adding them to malasada's Go
-module. Server state, credentials, payloads, and executables use temporary
-directories and are removed when the test finishes. Logs default to
+Use `MALASADA_TEST_ARCH=arm64` on an arm64 host. For a focused local run, append
+filters such as `-transports http -implant-modes beacon` to the script command;
+both compression settings still run. CI uses the complete matrix.
+
+The script runs the harness unit tests and builds the driver against Sliver's
+vendored dependencies without adding them to malasada's Go module. Server
+state, credentials, payloads, and executables use temporary directories and are
+removed when the test finishes. Logs and coverage reports default to
 `testdata/sliver/results`; override that location with `SLIVER_E2E_LOG_DIR`.

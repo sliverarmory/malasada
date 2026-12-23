@@ -1,4 +1,4 @@
-name: Sliver mTLS end-to-end
+name: Sliver end-to-end matrix
 
 on:
   pull_request:
@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   sliver-e2e:
-    name: Sliver mTLS (linux/${{ matrix.arch }})
+    name: Sliver matrix (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -74,7 +74,7 @@ jobs:
       - name: Regenerate stage0 from source
         run: go generate ./...
 
-      - name: Build and run Sliver mTLS session test
+      - name: Build and run Sliver transport and compression matrix
         env:
           MALASADA_TEST_ARCH: ${{ matrix.arch }}
           SLIVER_DIR: ${{ github.workspace }}/.cache/sliver
@@ -84,11 +84,23 @@ jobs:
           mkdir -p "$SLIVER_E2E_LOG_DIR"
           bash testdata/sliver/run.sh 2>&1 | tee "$SLIVER_E2E_LOG_DIR/e2e.log"
 
-      - name: Upload test logs
+      - name: Publish coverage summary
+        if: always()
+        run: |
+          if [[ -f testdata/sliver/results/coverage.md ]]; then
+            cat testdata/sliver/results/coverage.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Sliver coverage report was not produced; see job logs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload test logs and coverage
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sliver-e2e-logs-${{ matrix.arch }}
-          path: testdata/sliver/results/*.log
+          name: sliver-e2e-results-${{ matrix.arch }}
+          path: |
+            testdata/sliver/results/**/*.log
+            testdata/sliver/results/coverage.json
+            testdata/sliver/results/coverage.md
           if-no-files-found: ignore
           retention-days: 7

@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,16 +22,15 @@ import (
 	"time"
 
 	clientassets "github.com/bishopfox/sliver/client/assets"
-	consts "github.com/bishopfox/sliver/client/constants"
 	clienttransport "github.com/bishopfox/sliver/client/transport"
 	"github.com/bishopfox/sliver/protobuf/clientpb"
 	"github.com/bishopfox/sliver/protobuf/commonpb"
 	"github.com/bishopfox/sliver/protobuf/rpcpb"
-	"github.com/bishopfox/sliver/protobuf/sliverpb"
 )
 
 type options struct {
 	server, malasada, runner, arch, logDir  string
+	transports, modes                       string
 	timeout, startupTimeout, sessionTimeout time.Duration
 }
 
@@ -41,22 +41,24 @@ func main() {
 	flag.StringVar(&opts.runner, "runner", "", "native testdata/runner executable")
 	flag.StringVar(&opts.arch, "arch", "", "expected Linux architecture (amd64 or arm64)")
 	flag.StringVar(&opts.logDir, "log-dir", "", "directory for diagnostic logs")
-	flag.DurationVar(&opts.timeout, "timeout", 40*time.Minute, "overall test timeout")
+	flag.StringVar(&opts.transports, "transports", "mtls,wg,http", "comma-separated transports")
+	flag.StringVar(&opts.modes, "implant-modes", "session,beacon", "comma-separated implant modes")
+	flag.DurationVar(&opts.timeout, "timeout", 60*time.Minute, "overall test timeout")
 	flag.DurationVar(&opts.startupTimeout, "startup-timeout", 10*time.Minute, "daemon startup timeout")
 	flag.DurationVar(&opts.sessionTimeout, "session-timeout", 3*time.Minute, "implant connection timeout")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, opts); err != nil {
-		fmt.Fprintf(os.Stderr, "FAIL: Sliver mTLS E2E: %v\n", err)
-		for _, name := range []string{"server.log", "operator.log", "conversion.log", "runner.log"} {
+		fmt.Fprintf(os.Stderr, "FAIL: Sliver E2E: %v\n", err)
+		for _, name := range []string{"server.log", "operator.log"} {
 			printLogTail(filepath.Join(opts.logDir, name))
 		}
 		os.Exit(1)
 	}
 }
 
-func run(parent context.Context, opts options) error {
+func run(parent context.Context, opts options) (resultErr error) {
 	if runtime.GOOS != "linux" || (opts.arch != "amd64" && opts.arch != "arm64") || runtime.GOARCH != opts.arch {
 		return fmt.Errorf("driver is %s/%s, expected linux/%s (amd64 or arm64)", runtime.GOOS, runtime.GOARCH, opts.arch)
 	}
@@ -71,6 +73,12 @@ func run(parent context.Context, opts options) error {
 	if err := os.MkdirAll(opts.logDir, 0o700); err != nil {
 		return err
 	}
+	cases, err := matrixCases(opts.transports, opts.modes)
+	if err != nil {
+		return err
+	}
+	// Even startup failures produce a report with every expected case visible.
+	defer func() { resultErr = errors.Join(resultErr, writeReport(opts.logDir, opts.arch, cases)) }()
 	ctx, cancel := context.WithTimeout(parent, opts.timeout)
 	defer cancel()
 	work, err := os.MkdirTemp("", "malasada-sliver-")
@@ -124,44 +132,74 @@ func run(parent context.Context, opts options) error {
 		return fmt.Errorf("query server: %w", err)
 	}
 
-	mtlsPort, err := unusedPort()
-	if err != nil {
-		return err
-	}
-	rpcCtx, rpcCancel = context.WithTimeout(ctx, 20*time.Second)
-	listener, err := rpc.StartMTLSListener(rpcCtx, &clientpb.MTLSListenerReq{Host: "127.0.0.1", Port: uint32(mtlsPort)})
-	rpcCancel()
-	if err != nil {
-		return fmt.Errorf("start mTLS listener: %w", err)
-	}
-	if listener == nil || listener.JobID == 0 {
-		return errors.New("mTLS listener returned no job")
-	}
+	listeners := make(map[string]*listener)
+	listenerErrors := make(map[string]error)
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
-		_, _ = rpc.KillJob(cleanupCtx, &clientpb.KillJobReq{ID: listener.JobID})
+		for _, l := range listeners {
+			_, _ = rpc.KillJob(cleanupCtx, &clientpb.KillJobReq{ID: l.jobID})
+		}
 	}()
-	listenerCtx, listenerCancel := context.WithTimeout(ctx, 20*time.Second)
-	err = waitForTCP(listenerCtx, mtlsPort, server)
-	listenerCancel()
-	if err != nil {
-		return fmt.Errorf("wait for mTLS listener: %w", err)
+	for i := range cases {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, matrixError(cases))
+		}
+		c := &cases[i]
+		started := time.Now()
+		l, exists := listeners[c.Transport]
+		if !exists && listenerErrors[c.Transport] == nil {
+			l, err = startListener(ctx, rpc, server, c.Transport)
+			if err != nil {
+				listenerErrors[c.Transport] = err
+			} else {
+				listeners[c.Transport] = l
+			}
+		}
+		caseErr := listenerErrors[c.Transport]
+		if caseErr == nil {
+			caseErr = runCase(ctx, opts, rpc, server, l, env, work, c)
+		}
+		c.DurationMS = time.Since(started).Milliseconds()
+		c.Status = "pass"
+		if caseErr != nil {
+			c.Status, c.Detail = "fail", caseErr.Error()
+			fmt.Fprintf(os.Stderr, "FAIL: linux/%s %s: %v\n", opts.arch, c.name(), caseErr)
+			for _, name := range []string{"conversion.log", "runner.log"} {
+				printLogTail(filepath.Join(opts.logDir, "logs", c.name(), name))
+			}
+		} else {
+			fmt.Printf("PASS: linux/%s %s registration and ping\n", opts.arch, c.name())
+		}
+		// Preserve completed results if the job is interrupted during a later case.
+		if err := writeReport(opts.logDir, opts.arch, cases); err != nil {
+			return err
+		}
 	}
-	c2 := fmt.Sprintf("mtls://127.0.0.1:%d", mtlsPort)
-	fmt.Printf("Generating linux/%s Sliver session shared library for %s\n", opts.arch, c2)
+	if err := matrixError(cases); err != nil {
+		return err
+	}
+	fmt.Printf("PASS: linux/%s all %d Sliver matrix cases\n", opts.arch, len(cases))
+	return nil
+}
+
+func runCase(ctx context.Context, opts options, rpc rpcpb.SliverRPCClient, server *process, l *listener, env []string, work string, c *caseResult) error {
+	caseDir := filepath.Join(work, c.name())
+	logDir := filepath.Join(opts.logDir, "logs", c.name())
+	for _, dir := range []string{caseDir, logDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	defer os.RemoveAll(caseDir)
+	config, err := implantConfig(ctx, rpc, opts.arch, c.Mode, l)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Generating linux/%s %s shared library for %s\n", opts.arch, c.name(), l.c2URL)
 	buildCtx, buildCancel := context.WithTimeout(ctx, 20*time.Minute)
 	generated, err := rpc.Generate(buildCtx, &clientpb.GenerateReq{
-		Name: "malasada" + opts.arch,
-		Config: &clientpb.ImplantConfig{
-			GOOS: "linux", GOARCH: opts.arch, TemplateName: "sliver",
-			IsBeacon: false, Format: clientpb.OutputFormat_SHARED_LIB, IsSharedLib: true,
-			RunAtLoad: false, Exports: []string{"StartW"}, ObfuscateSymbols: false,
-			C2: []*clientpb.ImplantC2{{URL: c2}}, IncludeMTLS: true,
-			HTTPC2ConfigName: consts.DefaultC2Profile, ConnectionStrategy: "s",
-			ReconnectInterval: int64(time.Second), PollTimeout: int64(time.Second),
-			MaxConnectionErrors: 10, NetGoEnabled: true,
-		},
+		Name: "malasada-" + opts.arch + "-" + c.name(), Config: config,
 	})
 	buildCancel()
 	if err != nil {
@@ -170,85 +208,45 @@ func run(parent context.Context, opts options) error {
 	if generated == nil || generated.File == nil || len(generated.File.Data) == 0 || generated.ImplantName == "" {
 		return errors.New("Sliver returned an empty shared library or implant name")
 	}
-	library, blob := filepath.Join(work, "sliver.so"), filepath.Join(work, "sliver.bin")
+	c.LibrarySHA256 = fmt.Sprintf("%x", sha256.Sum256(generated.File.Data))
+	library, blob := filepath.Join(caseDir, "sliver.so"), filepath.Join(caseDir, "sliver.bin")
 	if err := os.WriteFile(library, generated.File.Data, 0o600); err != nil {
 		return err
 	}
 	// Requesting Sliver SHELLCODE would test its vendored malasada. Always use
 	// this checkout's CLI to convert the generated shared library instead.
-	if err := runCommand(ctx, 3*time.Minute, env, filepath.Join(opts.logDir, "conversion.log"),
-		opts.malasada, "--call-export", "StartW", "-o", blob, library); err != nil {
+	args := []string{"--call-export", "StartW", "-o", blob}
+	if c.Compression == "aplib" {
+		args = append(args, "--compress")
+	}
+	args = append(args, library)
+	if err := runCommand(ctx, 3*time.Minute, env, filepath.Join(logDir, "conversion.log"), opts.malasada, args...); err != nil {
 		return fmt.Errorf("convert shared library: %w", err)
 	}
-	runner, err := startProcess(ctx, env, filepath.Join(opts.logDir, "runner.log"), opts.runner, blob)
+	file, err := os.Open(blob)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	c.PayloadBytes, err = io.Copy(hash, file)
+	file.Close()
+	if err != nil {
+		return err
+	}
+	c.PayloadSHA256 = fmt.Sprintf("%x", hash.Sum(nil))
+	runner, err := startProcess(ctx, env, filepath.Join(logDir, "runner.log"), opts.runner, blob)
 	if err != nil {
 		return fmt.Errorf("execute converted blob: %w", err)
 	}
 	defer runner.stop()
 	sessionCtx, sessionCancel := context.WithTimeout(ctx, opts.sessionTimeout)
-	session, err := waitForSession(sessionCtx, rpc, server, runner, generated.ImplantName, opts.arch, c2)
+	target, err := waitForTarget(sessionCtx, rpc, server, runner, l, generated.ImplantName, opts.arch, c.Mode)
 	sessionCancel()
 	if err != nil {
-		return fmt.Errorf("wait for implant session: %w", err)
+		return fmt.Errorf("wait for implant registration: %w", err)
 	}
-	fmt.Printf("Connected mTLS session %s (%s, linux/%s, pid %d)\n", session.ID, session.Name, session.Arch, session.PID)
-	const nonce = int32(0x5a17c0de)
-	pingCtx, pingCancel := context.WithTimeout(ctx, 20*time.Second)
-	response, err := rpc.Ping(pingCtx, &sliverpb.Ping{
-		Nonce: nonce, Request: &commonpb.Request{SessionID: session.ID, Timeout: int64(20 * time.Second)},
-	})
-	pingCancel()
-	if err != nil {
-		return fmt.Errorf("ping session: %w", err)
-	}
-	if response == nil {
-		return errors.New("ping returned no response")
-	}
-	if status := response.GetResponse(); status.GetErr() != "" || status.GetAsync() {
-		return fmt.Errorf("ping failed or returned an asynchronous task: %v", status)
-	}
-	if response.Nonce != nonce {
-		return fmt.Errorf("ping nonce mismatch: got %d, want %d", response.Nonce, nonce)
-	}
-	if err := runner.alive(); err != nil {
-		return err
-	}
-	fmt.Printf("PASS: linux/%s Sliver mTLS session and ping (nonce %d)\n", opts.arch, nonce)
-	return nil
-}
-
-func waitForSession(ctx context.Context, rpc rpcpb.SliverRPCClient, server, runner *process, name, arch, c2 string) (*clientpb.Session, error) {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		for _, p := range []*process{server, runner} {
-			if err := p.alive(); err != nil {
-				return nil, err
-			}
-		}
-		pollCtx, pollCancel := context.WithTimeout(ctx, 5*time.Second)
-		sessions, err := rpc.GetSessions(pollCtx, &commonpb.Empty{})
-		pollCancel()
-		if err != nil {
-			return nil, fmt.Errorf("list sessions: %w", err)
-		}
-		for _, session := range sessions.GetSessions() {
-			if session.GetName() != name {
-				continue
-			}
-			if session.ID == "" || session.IsDead || session.OS != "linux" || session.Arch != arch ||
-				session.PID != int32(runner.cmd.Process.Pid) || session.Transport != "mtls" || session.ActiveC2 != c2 {
-				return nil, fmt.Errorf("unexpected session: id=%q dead=%t os=%q arch=%q pid=%d transport=%q c2=%q",
-					session.ID, session.IsDead, session.OS, session.Arch, session.PID, session.Transport, session.ActiveC2)
-			}
-			return session, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
-		}
-	}
+	fmt.Printf("Connected %s %s (%s, linux/%s, pid %d)\n", l.transport, c.Mode, generated.ImplantName, opts.arch, runner.cmd.Process.Pid)
+	return pingTarget(ctx, rpc, server, runner, target)
 }
 
 type process struct {

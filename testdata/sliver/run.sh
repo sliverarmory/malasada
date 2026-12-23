@@ -54,15 +54,25 @@ gcc -O2 -Wall -Wextra -Werror -o "$build_dir/runner" testdata/runner/runner.c
 # Use Sliver's vendored RPC client and its normal server build. The conversion
 # under test is performed by the malasada CLI built from this checkout above.
 cd "$sliver_dir"
+driver_files=("$repo_dir"/testdata/sliver/*.go)
+driver_sources=()
+for driver_file in "${driver_files[@]}"; do
+  if [[ "$driver_file" != *_test.go ]]; then
+    driver_sources+=("$driver_file")
+  fi
+done
+go test -count=1 -timeout=2m -buildvcs=false -mod=vendor -trimpath \
+  -tags client,go_sqlite "${driver_files[@]}"
 go run -buildvcs=false -mod=vendor -trimpath ./util/cmd/assets
 go build -buildvcs=false -mod=vendor -trimpath -tags go_sqlite,server \
   -o "$build_dir/sliver-server" ./server
 go build -buildvcs=false -mod=vendor -trimpath -tags client,go_sqlite \
-  -o "$build_dir/sliver-e2e" "$repo_dir/testdata/sliver/main.go"
+  -o "$build_dir/sliver-e2e" "${driver_sources[@]}"
 
 "$build_dir/sliver-e2e" \
   -server "$build_dir/sliver-server" \
   -malasada "$build_dir/malasada" \
   -runner "$build_dir/runner" \
   -arch "$native_arch" \
-  -log-dir "$log_dir"
+  -log-dir "$log_dir" \
+  "$@"
