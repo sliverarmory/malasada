@@ -1,0 +1,28 @@
+name: End-to-end
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Reusable release validation must not cancel another run on the same commit.
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  stage0:
+    uses: ./.github/workflows/stage0.yml
+
+  language-e2e:
+    needs: stage0
+    uses: ./.github/workflows/language-e2e.yml
+
+  sliver-e2e:
+    needs: stage0
+    uses: ./.github/workflows/sliver-e2e.yml

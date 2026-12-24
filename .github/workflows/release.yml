@@ -18,49 +18,15 @@ env:
   BINARY_NAME: malasada
 
 jobs:
-  stage0:
-    name: Generate stage0 (zig)
-    runs-on: macos-14
-    timeout-minutes: 20
-    steps:
-      - name: Check Out Code
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-
-      - name: Install Zig
-        run: brew install zig
-
-      - name: Generate Embedded stage0
-        run: go generate ./...
-
-      - name: Verify stage0 Binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f internal/stage0/stage0_linux_386.bin
-          test -f internal/stage0/stage0_linux_amd64.bin
-          test -f internal/stage0/stage0_linux_arm64.bin
-
-      - name: Upload stage0 Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: stage0-bins
-          path: |
-            internal/stage0/stage0_linux_386.bin
-            internal/stage0/stage0_linux_amd64.bin
-            internal/stage0/stage0_linux_arm64.bin
-          if-no-files-found: error
-          retention-days: 5
+  validation:
+    name: Generate stage0 and pass both E2E suites
+    uses: ./.github/workflows/e2e.yml
+    permissions:
+      contents: read
 
   build-linux:
     name: Build CLI (linux/${{ matrix.goarch }})
-    needs: stage0
+    needs: validation
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -78,33 +44,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Download stage0 Artifacts
-        uses: actions/download-artifact@v5
-        with:
-          name: stage0-bins
-          path: .stage0-artifact
-
-      - name: Install stage0 Artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f internal/stage0/stage0_linux_386.bin internal/stage0/stage0_linux_amd64.bin internal/stage0/stage0_linux_arm64.bin
-
-          bin_386="$(find .stage0-artifact -type f -name 'stage0_linux_386.bin' -print -quit)"
-          bin_amd64="$(find .stage0-artifact -type f -name 'stage0_linux_amd64.bin' -print -quit)"
-          bin_arm64="$(find .stage0-artifact -type f -name 'stage0_linux_arm64.bin' -print -quit)"
-
-          test -n "${bin_386}"
-          test -n "${bin_amd64}"
-          test -n "${bin_arm64}"
-
-          cp "${bin_386}" internal/stage0/stage0_linux_386.bin
-          cp "${bin_amd64}" internal/stage0/stage0_linux_amd64.bin
-          cp "${bin_arm64}" internal/stage0/stage0_linux_arm64.bin
-
-          test -f internal/stage0/stage0_linux_386.bin
-          test -f internal/stage0/stage0_linux_amd64.bin
-          test -f internal/stage0/stage0_linux_arm64.bin
+      - name: Install shared stage0 artifact
+        uses: ./.github/actions/install-stage0
 
       - name: Go Build
         shell: bash
@@ -128,8 +69,8 @@ jobs:
 
   build-darwin:
     name: Build CLI (darwin/${{ matrix.goarch }})
-    needs: stage0
-    runs-on: macos-14
+    needs: validation
+    runs-on: macos-15
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -146,33 +87,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Download stage0 Artifacts
-        uses: actions/download-artifact@v5
-        with:
-          name: stage0-bins
-          path: .stage0-artifact
-
-      - name: Install stage0 Artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f internal/stage0/stage0_linux_386.bin internal/stage0/stage0_linux_amd64.bin internal/stage0/stage0_linux_arm64.bin
-
-          bin_386="$(find .stage0-artifact -type f -name 'stage0_linux_386.bin' -print -quit)"
-          bin_amd64="$(find .stage0-artifact -type f -name 'stage0_linux_amd64.bin' -print -quit)"
-          bin_arm64="$(find .stage0-artifact -type f -name 'stage0_linux_arm64.bin' -print -quit)"
-
-          test -n "${bin_386}"
-          test -n "${bin_amd64}"
-          test -n "${bin_arm64}"
-
-          cp "${bin_386}" internal/stage0/stage0_linux_386.bin
-          cp "${bin_amd64}" internal/stage0/stage0_linux_amd64.bin
-          cp "${bin_arm64}" internal/stage0/stage0_linux_arm64.bin
-
-          test -f internal/stage0/stage0_linux_386.bin
-          test -f internal/stage0/stage0_linux_amd64.bin
-          test -f internal/stage0/stage0_linux_arm64.bin
+      - name: Install shared stage0 artifact
+        uses: ./.github/actions/install-stage0
 
       - name: Go Build
         shell: bash
@@ -196,7 +112,7 @@ jobs:
 
   build-windows:
     name: Build CLI (windows/${{ matrix.goarch }})
-    needs: stage0
+    needs: validation
     runs-on: windows-latest
     timeout-minutes: 20
     strategy:
@@ -214,33 +130,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Download stage0 Artifacts
-        uses: actions/download-artifact@v5
-        with:
-          name: stage0-bins
-          path: .stage0-artifact
-
-      - name: Install stage0 Artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f internal/stage0/stage0_linux_386.bin internal/stage0/stage0_linux_amd64.bin internal/stage0/stage0_linux_arm64.bin
-
-          bin_386="$(find .stage0-artifact -type f -name 'stage0_linux_386.bin' -print -quit)"
-          bin_amd64="$(find .stage0-artifact -type f -name 'stage0_linux_amd64.bin' -print -quit)"
-          bin_arm64="$(find .stage0-artifact -type f -name 'stage0_linux_arm64.bin' -print -quit)"
-
-          test -n "${bin_386}"
-          test -n "${bin_amd64}"
-          test -n "${bin_arm64}"
-
-          cp "${bin_386}" internal/stage0/stage0_linux_386.bin
-          cp "${bin_amd64}" internal/stage0/stage0_linux_amd64.bin
-          cp "${bin_arm64}" internal/stage0/stage0_linux_arm64.bin
-
-          test -f internal/stage0/stage0_linux_386.bin
-          test -f internal/stage0/stage0_linux_amd64.bin
-          test -f internal/stage0/stage0_linux_arm64.bin
+      - name: Install shared stage0 artifact
+        uses: ./.github/actions/install-stage0
 
       - name: Go Build
         shell: bash
@@ -266,7 +157,7 @@ jobs:
     name: Tagged Release
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs:
-      - stage0
+      - validation
       - build-linux
       - build-darwin
       - build-windows
@@ -290,6 +181,15 @@ jobs:
         with:
           name: stage0-bins
           path: release
+
+      - name: Verify stage0 and checksum release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum --check SHA256SUMS
+          mv SHA256SUMS stage0-SHA256SUMS
+          sha256sum --binary malasada_* stage0_linux_*.bin stage0-provenance.txt stage0-SHA256SUMS > SHA256SUMS
 
       - name: Publish Release
         env:

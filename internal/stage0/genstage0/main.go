@@ -7,14 +7,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 func main() {
 	var (
-		zigPath string
-		outDir  string
+		zigPath        string
+		zigVersionFile string
+		outDir         string
 	)
 	flag.StringVar(&zigPath, "zig", "", "Path to zig binary (default: from PATH)")
+	flag.StringVar(&zigVersionFile, "zig-version-file", ".zig-version", "Path to the pinned Zig version file")
 	flag.StringVar(&outDir, "out", "", "Output directory (required)")
 	flag.Parse()
 
@@ -29,6 +32,21 @@ func main() {
 			fatalf("zig not found in PATH")
 		}
 		zig = p
+	}
+	versionBytes, err := os.ReadFile(zigVersionFile)
+	if err != nil {
+		fatalf("read pinned Zig version: %v", err)
+	}
+	expectedVersion := strings.TrimSpace(string(versionBytes))
+	if expectedVersion == "" {
+		fatalf("empty pinned Zig version in %s", zigVersionFile)
+	}
+	versionOutput, err := exec.Command(zig, "version").Output()
+	if err != nil {
+		fatalf("zig version: %v", err)
+	}
+	if version := strings.TrimSpace(string(versionOutput)); version != expectedVersion {
+		fatalf("Zig %s does not match pinned version %s; install it with scripts/install-zig.sh", version, expectedVersion)
 	}
 
 	stage0C := filepath.Join(outDir, "stage0.c")
@@ -80,6 +98,16 @@ func main() {
 		// here can introduce relocations we do not apply to the raw blob.
 		if t.zigTarget == "x86_64-linux-gnu" || t.zigTarget == "x86-linux-gnu" || t.zigTarget == "arm-linux-gnueabihf" {
 			args = append(args, "-fpie", "-pie")
+		}
+		// aarch64 normally addresses data with adrp+add, whose immediate
+		// encodes the link-time low 12 bits of the target address. When the
+		// blob is copied into a mapping at a non-page-aligned offset (e.g.
+		// behind an encoder's decoder stub), those low bits point into the
+		// wrong place and stage0 reads garbage. The tiny code model keeps the
+		// whole blob within the +/-1MB adr range, so every reference stays a
+		// single pc-relative adr that is correct at any offset.
+		if t.zigTarget == "aarch64-linux-gnu" {
+			args = append(args, "-mcmodel=tiny")
 		}
 		if stage0Debug {
 			args = append(args, "-DMALASADA_STAGE0_DEBUG=1")

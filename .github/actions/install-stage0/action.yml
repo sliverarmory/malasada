@@ -1,0 +1,32 @@
+name: Install shared stage0
+description: Install and verify the stage0 artifact generated once in this workflow run.
+runs:
+  using: composite
+  steps:
+    - name: Remove checked-in stage0 blobs
+      shell: bash
+      run: |
+        set -euo pipefail
+        rm -f internal/stage0/stage0_linux_*.bin internal/stage0/SHA256SUMS internal/stage0/stage0-provenance.txt
+
+    - name: Download shared stage0
+      uses: actions/download-artifact@v5
+      with:
+        name: stage0-bins
+        path: internal/stage0
+
+    - name: Verify shared stage0
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd internal/stage0
+        test -s stage0_linux_386.bin
+        test -s stage0_linux_amd64.bin
+        test -s stage0_linux_arm64.bin
+        test -s stage0_linux_arm.bin
+        if command -v sha256sum >/dev/null 2>&1; then
+          sha256sum --check SHA256SUMS
+        else
+          shasum -a 256 --check SHA256SUMS
+        fi
+        cat stage0-provenance.txt SHA256SUMS
