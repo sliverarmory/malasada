@@ -2,7 +2,7 @@
 ARG GO_VERSION=1.25.6
 ARG STAGE0_SOURCE=stage0
 
-# Zig runs on the builder's architecture and generates all three loader blobs.
+# Zig runs on the builder's architecture and generates all four loader blobs.
 # Testing linux/386 therefore does not require a 32-bit Zig distribution.
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS stage0
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils \
@@ -16,7 +16,7 @@ COPY go.mod go.sum ./
 COPY internal/stage0 ./internal/stage0
 RUN go run ./internal/stage0/genstage0 -out ./internal/stage0 \
   && cd internal/stage0 \
-  && sha256sum --binary stage0_linux_386.bin stage0_linux_amd64.bin stage0_linux_arm64.bin > SHA256SUMS
+  && sha256sum --binary stage0_linux_386.bin stage0_linux_amd64.bin stage0_linux_arm64.bin stage0_linux_arm.bin > SHA256SUMS
 
 # CI supplies the exact blobs produced by its shared generation job. Requiring
 # the manifest prevents accidentally falling back to the committed binaries.
@@ -24,6 +24,7 @@ FROM scratch AS stage0-artifact
 COPY internal/stage0/stage0_linux_386.bin /src/internal/stage0/
 COPY internal/stage0/stage0_linux_amd64.bin /src/internal/stage0/
 COPY internal/stage0/stage0_linux_arm64.bin /src/internal/stage0/
+COPY internal/stage0/stage0_linux_arm.bin /src/internal/stage0/
 COPY internal/stage0/SHA256SUMS /src/internal/stage0/
 
 FROM ${STAGE0_SOURCE} AS stage0-selected
@@ -59,6 +60,7 @@ COPY . .
 COPY --from=stage0-selected /src/internal/stage0/stage0_linux_386.bin ./internal/stage0/
 COPY --from=stage0-selected /src/internal/stage0/stage0_linux_amd64.bin ./internal/stage0/
 COPY --from=stage0-selected /src/internal/stage0/stage0_linux_arm64.bin ./internal/stage0/
+COPY --from=stage0-selected /src/internal/stage0/stage0_linux_arm.bin ./internal/stage0/
 COPY --from=stage0-selected /src/internal/stage0/SHA256SUMS ./internal/stage0/
 RUN cd internal/stage0 && sha256sum --check SHA256SUMS
 

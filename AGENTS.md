@@ -1,6 +1,6 @@
 # malasada
 
-malasada converts a Linux ELF shared object (`.so`) into a position-independent `.bin` blob executed directly from memory. It is "Donut for Linux" and intentionally avoids `memfd`/`execveat` and writing to disk. The CLI itself runs on Linux, macOS, and Windows, but the payloads it generates only target Linux amd64/arm64/386.
+malasada converts a Linux ELF shared object (`.so`) into a position-independent `.bin` blob executed directly from memory. It is "Donut for Linux" and intentionally avoids `memfd`/`execveat` and writing to disk. The CLI itself runs on Linux, macOS, and Windows, but the payloads it generates only target Linux amd64/arm64/386/arm (ARMv7 hard-float).
 
 ## Commands
 
@@ -11,7 +11,7 @@ make stage0     # go generate ./... — regenerate embedded stage0 blobs (needs 
 make docker-test-386  # end-to-end test in a linux/386 container
 ```
 
-- Building and testing require the three embedded `internal/stage0/stage0_linux_*.bin` blobs to exist; `make build`/`make test` fail with "Run: make stage0" if missing. `go generate ./...` (pinned Zig required) regenerates them from `internal/stage0/stage0.c` + `linker.ld`.
+- Building and testing require the four embedded `internal/stage0/stage0_linux_*.bin` blobs to exist; `make build`/`make test` fail with "Run: make stage0" if missing. `go generate ./...` (pinned Zig required) regenerates them from `internal/stage0/stage0.c` + `linker.ld`.
 - Zig is only needed for `go generate`, Docker e2e tests, and building the test runner — not for building or unit-testing the CLI.
 
 ## Architecture

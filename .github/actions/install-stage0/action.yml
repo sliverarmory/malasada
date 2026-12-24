@@ -23,6 +23,7 @@ runs:
         test -s stage0_linux_386.bin
         test -s stage0_linux_amd64.bin
         test -s stage0_linux_arm64.bin
+        test -s stage0_linux_arm.bin
         if command -v sha256sum >/dev/null 2>&1; then
           sha256sum --check SHA256SUMS
         else

@@ -36,7 +36,7 @@ jobs:
           zig_version=$(zig version)
           commit=$(git rev-parse HEAD)
           cd internal/stage0
-          sha256sum --binary stage0_linux_386.bin stage0_linux_amd64.bin stage0_linux_arm64.bin > SHA256SUMS
+          sha256sum --binary stage0_linux_386.bin stage0_linux_amd64.bin stage0_linux_arm64.bin stage0_linux_arm.bin > SHA256SUMS
           sha256sum --check SHA256SUMS
           printf 'commit=%s\nzig=%s\nbuilder=linux/amd64\n' "$commit" "$zig_version" > stage0-provenance.txt
           cat stage0-provenance.txt SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
@@ -49,6 +49,7 @@ jobs:
             internal/stage0/stage0_linux_386.bin
             internal/stage0/stage0_linux_amd64.bin
             internal/stage0/stage0_linux_arm64.bin
+            internal/stage0/stage0_linux_arm.bin
             internal/stage0/SHA256SUMS
             internal/stage0/stage0-provenance.txt
           if-no-files-found: error

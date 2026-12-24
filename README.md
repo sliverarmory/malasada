@@ -8,6 +8,7 @@ This project intentionally avoids `memfd` (`memfd_create`, `execveat` on memfd, 
 
 - Linux `amd64`
 - Linux `arm64`
+- Linux `arm` (ARMv7 hard-float)
 - Linux `386`
 
 ## Build
@@ -57,6 +58,7 @@ The repo embeds prebuilt `stage0` blobs:
 - `internal/stage0/stage0_linux_amd64.bin`
 - `internal/stage0/stage0_linux_arm64.bin`
 - `internal/stage0/stage0_linux_386.bin`
+- `internal/stage0/stage0_linux_arm.bin`
 
 Install the pinned compiler on Linux or macOS (amd64/arm64):
 
@@ -76,7 +78,7 @@ go generate ./...
 The CLI always uses the embedded `stage0` blobs; no Zig is needed to build the
 CLI or at runtime. Commit regenerated blobs alongside source changes.
 
-CI generates all three blobs once on Linux amd64, records their SHA-256 hashes
+CI generates all four blobs once on Linux amd64, records their SHA-256 hashes
 and source/compiler provenance, and uploads one `stage0-bins` artifact. Both
 the language and Sliver e2e suites download and verify those exact bytes.
 The release workflow invokes the same validation workflow, then embeds the
